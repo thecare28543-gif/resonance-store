@@ -2,6 +2,14 @@
 
 Newest first. One line per release: date · who · what · why.
 
+## 2026-12-17 · Sirinya Mungjuntuek · release 2026.12.16.6: HSA Serial scanning, real tray pictures, TH/EN switch, dashboard charts
+- **Dashboard (ภาพรวม):** chart panel under the KPIs (rack side vs 480 capacity, job age bins, 14-day trend, share by Product / Type, Top 10 oldest jobs), KPI sparklines and click-to-filter, hover card on rack positions and jobs, frozen first column in the Jobs / Data Entry tables, status strip (shift · fiscal week · last update), animated lab logo (`lib/logo-anim.js`). The sync chip now shows only when offline.
+- **HSA Serial** (shared key `resSerialV1`, synced like the other keys, no server change): scan SNs while receiving (optional; a warning when fewer than the quantity, more can be scanned later); Jobs → "SN x/y" window lists every SN with position · tray · pocket; "ยิง SN ออก" takes them out one by one (Scrap / back to owner / other lab), each SN takes 1 piece off its row, HOLD jobs are blocked; Pick List and zone moves carry the SNs; Ctrl+K finds an SN; Export HSA Serial CSV.
+- **Real tray pictures** (same HSA drawing as HSA MRB STORAGE): receive form (click a pocket = where the next SN goes), SN window, position window. IM = 2 × 4 = 8; FOF = 1 set of 3 layers × 12 = 36 (FOF capacity is now 36 everywhere, incl. 3D). Pieces without an SN show as a grey HSA.
+- **TH / EN switch:** button in the sidebar, users page and log-in page, kept per PC (`resLangV1`). Done in the browser by `lib/i18n.js` with the dictionary `lib/i18n-en.js`; the Thai source is unchanged. After changing Thai text run `python tools/i18n_missing.py`; `login.html` carries its own copy, regenerate with `python tools/i18n_login.py`.
+- Content uses the full screen width (no 1600 px cap). `server.js` unchanged.
+- VER 2026.12.16.6, sw cache v12. Tests: auth_api 43/43, e2e 24/24, ui_login 14/14, HSA Serial 14/14, tray pictures 11/11, EN view (no Thai left on screen, no JS errors).
+
 ## 2026-11-13 · Sirinya Mungjuntuek · release 2026.11.13: training manual as a web page
 - **manual.html:** the training manual (was only a PDF) is now a web page with the same content: contents list, 8 sections, A4 print layout (9 pages, same as the PDF), phone width. The อบรม page shows it inline, sized to its full height (no second scroll bar); contents links scroll the app page. "เปิดเต็มจอ / พิมพ์" opens it alone; the PDF stays as "ดาวน์โหลด PDF". Behind the log-in like every other page.
 - The 8 screenshots live in `app/manual/`. They and `training-manual.pdf` are now in the repository (the lab lead confirmed they are not confidential). If a picture is missing, its figure shows a note instead.
@@ -11,7 +19,8 @@ Newest first. One line per release: date · who · what · why.
 
 ## 2026-11-12 · Sirinya Mungjuntuek · lab logo, start-server.bat, move kit, single-file build (app.js / sync.js unchanged, VER stays 2026.11.11)
 - **Lab logo:** the 3-bar mark is replaced by the lab logo, embedded as a data-URI in `app/styles.css` (`.logo.lab`). The sidebar logo (`#homeLogo`) goes back to the main page (ภาพรวม tab, scroll to top); users.html links it to `/`; login.html shows it without a link.
-- **start-server.bat:** reads the port from `server-config.json` (default 8081); starts `deployun-server.vbs` only if nothing is listening, waits up to 20 s, then opens `/login.html`. CRLF line endings.
+- **start-server.bat:** reads the port from `server-config.json` (default 8081); starts `deploy
+un-server.vbs` only if nothing is listening, waits up to 20 s, then opens `/login.html`. CRLF line endings.
 - **Move kit** (`app/deploy/move-kit/`): `INSTALL.bat` + `install_new_pc.ps1` install the whole system on a new PC from a copy of the app folder and a `pg_dump` of the database (new random rs_app password, auto-start, firewall, never overwrites).
 - **Single-file build** (`tools/single-file/`): one HTML that runs without a server, with a browser-side copy of the log-in (GID / GID, roles, lock-out) and user admin. Not real security; the server version stays the real system.
 - Tests: auth_api 43/43, e2e 24/24, ui_login 14/14; single-file login 19/19.

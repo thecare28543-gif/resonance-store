@@ -20,7 +20,7 @@ const FLOORS = ['3','2','1'];
 const CELLS = ['IN','OUT'];
 const STORE_COLS = ['RACK','SIDE','FLOOR','CELL','STORE_LOCATION','ITEM','PRODUCT','TYPE','JOB_NO','QUANITY','Last_Editor','REMARK'];
 /* extra column kept with each store row: which test bench (T1-T3) the work came from. Exported after the company columns. */
-/* TRAY = tray kind for the 3D view (IM 8 / FOF 32 pieces). The company TYPE column is the test type (WKL, EVL, QUL, FA...). */
+/* TRAY = tray kind for the 3D view (IM 8 / FOF 36 pieces). The company TYPE column is the test type (WKL, EVL, QUL, FA...). */
 const EXTRA_COLS = ['TESTER', 'TRAY'];
 const EXPORT_COLS = [...STORE_COLS, ...EXTRA_COLS];
 const TESTERS = ['T1','T2','T3'];
@@ -34,7 +34,7 @@ const DISPOSE_OPTIONS = [
   { value:'Scrap', label:'ส่งทำ Scrap (Scrap)', cls:'scrap' },
   { value:'Other', label:'อื่นๆ (Other)', cls:'other' }
 ];
-/* team e-mail / Teams chat link for "แจ้งทีม": fill in at deployment (kept out of the repository) */
+/* HSA Resonance lab team - based on Sirinya's team roster (confirmed email pattern firstname.lastname@seagate.com) */
 const HSA_TEAM_EMAILS = [];
 /* Lab shift rotation (12-day cycle): Day x4, Off x2, Night x4, Off x2. Day 06:00-18:00, Night 18:00-06:00.
    Anchor 4 Oct 2026: crew C on day #4, crew A on night #2, crew B off. */
@@ -169,9 +169,9 @@ function zoneCheck(key, prod, type, held){
 const rowZoneCheck = r => zoneCheck(`${r.RACK}|${r.SIDE}|${r.FLOOR}|${String(r.CELL).toUpperCase()}`, r.PRODUCT, r.TYPE, isHeld(r.JOB_NO));
 /* rows of the store that sit in the wrong zone right now */
 const zoneViolations = () => store.map(r => ({ r, why: rowZoneCheck(r) })).filter(x => x.why);
-/* trays: IM holds 8, FOF 32, anything else counts as one tray per 8 pieces */
+/* trays: IM holds 8, FOF 36 (3 layers × 12, user 2026-12-16), anything else counts as one tray per 8 pieces */
 const trayKind = r => { const t = String(r.TRAY || '').toUpperCase(); return t === 'IM' || t === 'FOF' ? t : 'OTHER'; };
-const traysOf = (qty, kind) => Math.ceil(num(qty) / ({ IM:8, FOF:32 }[kind] || 8));
+const traysOf = (qty, kind) => Math.ceil(num(qty) / ({ IM:8, FOF:36 }[kind] || 8));
 const zoneTrays = key => { const [rk, sd, f, c] = key.split('|'); return positionRows(store, rk, sd, f, c).reduce((a, r) => a + traysOf(r.QUANITY, trayKind(r)), 0); };
 /* where the next tray goes: stack s (from the left), level l (from the bottom) */
 function slotText(key, addTrays){
@@ -211,6 +211,7 @@ function findZoneFor(jobKey){
 function moveJobTo(jobKey, key, why){
   const [rk, sd, f, c] = key.split('|');
   store.forEach(r => { if (normJob(r.JOB_NO) !== jobKey) return; r.RACK = rk; r.SIDE = sd; r.FLOOR = f; r.CELL = c; r.STORE_LOCATION = autoLoc(r); if (editor()) r.Last_Editor = editor(); });
+  snFollowMove(jobKey, key);
   logCtx = { src:'zone' };
   saveAll(false);
   showToast(`ย้าย ${jobKey} → ${keyTxt(key)} แล้ว`, `${why} · ${slotText(key, 1).text} · ย้ายถาดจริงให้ตรงด้วย`, 'warn');
@@ -690,6 +691,187 @@ function renderKPIs(rows){
   $('kOver').closest('.kpi').classList.toggle('zero', over === 0);
 }
 
+/* ===================== OVERVIEW CHARTS (2026-12-16) =====================
+   1 rack side vs capacity · 2 qty by Type · 3 job age · follow the dashboard filters.
+   4 trend of the whole store (Rack A / B), rebuilt from the history log, cached per day + log length. */
+const OVC_COL = { A:'#3B82C4', B:'#8B5CF6' };            /* same rack colours as the forecast chart */
+const AGE_BINS = [                                         /* same bands + colours as the 3D age X-ray legend */
+  { k:'lt7', t:'< 7 วัน', c:'#2FA84F', ok: d => d !== null && d < 7 },
+  { k:'7to13', t:'7–13 วัน', c:'#E3A008', ok: d => d !== null && d >= 7 && d < 14 },
+  { k:'ge14', t:'≥ 14 วัน', c:'#E5484D', ok: d => d !== null && d >= 14 },
+  { k:'none', t:'ไม่มีวันรับ', c:'#7A8794', ok: d => d === null },
+];
+function hbarsHTML(items, max, unit){
+  return items.map(x => {
+    const pct = max ? Math.max(x.v ? 1.5 : 0, x.v / max * 100) : 0;
+    return `<div class="hb" title="${esc(x.tip || `${x.label}: ${fmt(x.v)} ${unit}`)}"><span class="hb-l">${esc(x.label)}</span><span class="hb-t"><i style="width:${pct.toFixed(1)}%;background:${x.c}"></i></span><b class="hb-v">${esc(x.vt || fmt(x.v))}</b></div>`;
+  }).join('') || '<p class="hint-small">ไม่มีข้อมูลตามตัวกรอง</p>';
+}
+/* daily history of the whole store (end of each day, from the history log): drives the trend chart and the KPI sparklines.
+   Cached per day + log length, so the many re-renders a minute stay cheap. */
+let ovcHistCache = { key:'', h:null };
+function ovcHistory(){
+  const now = Date.now(), start = histStart || now, days = Math.min(14, Math.floor((now - start) / DAY));
+  if (days < 1 || !histLog.length) return null;
+  const key = `${new Date(now).toDateString()}|${histLog.length}|${store.length}|${sumQty(store)}|${days}`;
+  if (ovcHistCache.key === key) return ovcHistCache.h;
+  const h = { days, t:[], A:[], B:[], total:[], jobs:[], over:[] };
+  for (let i = days; i >= 0; i--){
+    const d = new Date(now - i * DAY); d.setHours(23, 59, 59, 999);
+    const t = Math.min(now, d.getTime()), rows = i ? rowsAt(t) : store;
+    h.t.push(t);
+    h.A.push(sumQty(rows.filter(r => r.RACK === 'A'))); h.B.push(sumQty(rows.filter(r => r.RACK === 'B')));
+    h.total.push(sumQty(rows));
+    h.jobs.push(new Set(rows.map(r => normJob(r.JOB_NO)).filter(Boolean)).size);
+    h.over.push(aggregateByLocation(rows).filter(l => l.qty >= LIMIT).length);
+  }
+  ovcHistCache = { key, h };
+  return h;
+}
+function ovcTrendHTML(){
+  const h = ovcHistory();
+  if (!h) return `<div class="empty-ins"><b>กำลังสะสมข้อมูล</b><span>ต้องมีประวัติอย่างน้อย 1 วัน กราฟนี้จึงจะขึ้น</span></div>`;
+  const A = h.t.map((t, i) => [t, h.A[i]]), B = h.t.map((t, i) => [t, h.B[i]]);
+  return lineChartSVG([{ color: OVC_COL.A, pts: A }, { color: OVC_COL.B, pts: B }]).replace('กราฟจำนวนชิ้นในแต่ละแร็ก', `จำนวนชิ้นใน Rack A และ B ย้อนหลัง ${h.days} วัน`)
+    + `<div class="chart-legend"><span><i style="background:${OVC_COL.A}"></i>Rack A · ตอนนี้ ${fmt(h.A[h.A.length - 1])}</span><span><i style="background:${OVC_COL.B}"></i>Rack B · ตอนนี้ ${fmt(h.B[h.B.length - 1])}</span></div>`;
+}
+/* small trend line inside a KPI card (same as HSA MRB STORAGE) */
+function sparkline(id, vals){
+  const el = $(id); if (!el) return;
+  if (!vals || vals.length < 2){ el.innerHTML = ''; el.removeAttribute('viewBox'); return; }
+  const W = 96, H = 30, mx = Math.max(1, ...vals), mn = Math.min(...vals), rng = Math.max(1, mx - mn);
+  const X = i => 2 + i * (W - 6) / Math.max(1, vals.length - 1), Y = v => H - 3 - (v - mn) / rng * (H - 8);
+  const d = vals.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join('');
+  el.setAttribute('viewBox', `0 0 ${W} ${H}`); el.setAttribute('width', W); el.setAttribute('height', H);
+  el.innerHTML = `<path d="${d}L${X(vals.length - 1)},${H}L${X(0)},${H}Z" fill="currentColor" opacity=".1"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="${X(vals.length - 1)}" cy="${Y(vals[vals.length - 1])}" r="2.6" fill="currentColor"/>`;
+}
+/* KPI cards as filters: Rack A / Rack B / Over Limit show only that; clicking the active card again (or Total) clears */
+function kpiFilterActive(){
+  const rk = filterState.rack, st = filterState.status, racks = FILTER_DEFS[0].get();
+  const only = (set, all, v) => set.size === all.length - 1 && !set.has(v) && all.includes(v);
+  if (only(rk, racks, 'A') && !st.size) return 'A';
+  if (only(rk, racks, 'B') && !st.size) return 'B';
+  if (!rk.size && only(st, ['empty', 'normal', 'warning', 'over'], 'over')) return 'over';
+  return '';
+}
+function kpiFilter(kind){
+  const was = kpiFilterActive();
+  Object.values(filterState).forEach(s => s.clear()); $('searchBox').value = '';
+  if (kind !== 'all' && kind !== was){
+    if (kind === 'A' || kind === 'B') FILTER_DEFS[0].get().filter(v => v !== kind).forEach(v => filterState.rack.add(v));
+    if (kind === 'over') ['empty', 'normal', 'warning'].forEach(v => filterState.status.add(v));
+  }
+  buildFilterBar(); renderDashboard();
+  const cleared = kind === 'all' || kind === was;
+  showToast(cleared ? 'ล้างตัวกรองแล้ว' : 'กรองจาก KPI', cleared ? 'แสดงข้อมูลทั้งหมด' : kind === 'A' ? 'แสดงเฉพาะ Rack A' : kind === 'B' ? 'แสดงเฉพาะ Rack B' : 'แสดงเฉพาะช่องที่เกิน 80 ชิ้น');
+}
+document.querySelectorAll('.kpi[data-kf]').forEach(k => {
+  k.addEventListener('click', () => kpiFilter(k.dataset.kf));
+  k.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); kpiFilter(k.dataset.kf); } });
+});
+/* donut: categorical slots in fixed order (validated palette, --s1..--s8 in styles.css); colour follows the entity:
+   the slot comes from the rank over the WHOLE store, so a filter never repaints a product */
+const DN_PALETTE = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
+const DN_OTHER = 'var(--s-other)';
+function qtyByKey(rows, f){ const m = new Map(); rows.forEach(r => { const k = f(r); m.set(k, (m.get(k) || 0) + num(r.QUANITY)); }); return [...m].map(([k, n]) => ({ k, n })).sort((a, b) => b.n - a.n || String(a.k).localeCompare(String(b.k))); }
+function donutHTML(rows, f){
+  const order = qtyByKey(store, f).map(x => x.k);
+  let list = qtyByKey(rows, f).filter(x => x.n > 0);
+  const colorOf = k => { const i = order.indexOf(k); return i >= 0 && i < DN_PALETTE.length ? DN_PALETTE[i] : DN_OTHER; };
+  const keep = list.filter(x => colorOf(x.k) !== DN_OTHER), rest = list.filter(x => colorOf(x.k) === DN_OTHER);
+  list = rest.length ? [...keep, { k:'อื่นๆ', n: rest.reduce((a, x) => a + x.n, 0), other:true }] : keep;
+  const total = list.reduce((a, x) => a + x.n, 0);
+  if (!total) return '<p class="hint-small">ไม่มีข้อมูลตามตัวกรอง</p>';
+  const R0 = 52, C = 2 * Math.PI * R0, gap = list.length > 1 ? 2 : 0; let off = 0;
+  const arcs = list.map(x => { const len = x.n / total * C, vis = Math.max(0.5, len - gap), c = x.other ? DN_OTHER : colorOf(x.k);
+    const a = `<circle class="dn-seg" r="${R0}" cx="70" cy="70" fill="none" stroke="${c}" stroke-width="20" stroke-dasharray="${vis} ${C - vis}" stroke-dashoffset="${-off}" transform="rotate(-90 70 70)"><title>${esc(x.k)} · ${fmt(x.n)} ชิ้น (${(x.n / total * 100).toFixed(1)}%)</title></circle>`; off += len; return a; }).join('');
+  const legend = list.map(x => `<li><i style="background:${x.other ? DN_OTHER : colorOf(x.k)}"></i><span>${esc(x.k)}</span><b>${fmt(x.n)}</b><small>${Math.round(x.n / total * 100)}%</small></li>`).join('');
+  return `<div class="donut"><svg viewBox="0 0 140 140" role="img" aria-label="รวม ${fmt(total)} ชิ้น">${arcs}<text x="70" y="64" text-anchor="middle" class="dn-l">รวม</text><text x="70" y="86" text-anchor="middle" class="dn-n">${fmt(total)}</text></svg><ul class="dn-legend">${legend}</ul></div>`;
+}
+/* Top 10: the jobs that have been in the store longest (by Received Date) */
+function top10HTML(rows){
+  const list = storeJobs(rows).map(j => ({ ...j, days: daysBetween(parseFlexibleDate(j.detail && j.detail['Received Date'])) }))
+    .filter(j => j.days !== null).sort((a, b) => b.days - a.days).slice(0, 10);
+  if (!list.length) return '<p class="hint-small">ยังไม่มี Job ที่มี Received Date ตามตัวกรอง</p>';
+  const ageCls = d => d >= 14 ? 'ag-over' : d >= 7 ? 'ag-warn' : 'ag-ok';
+  return `<div class="t10-wrap"><table class="t10"><thead><tr><th>#</th><th>Job No.</th><th>Product</th><th>Qty</th><th>ตำแหน่ง</th><th>Owner</th><th>อายุ</th><th>Test Status</th></tr></thead><tbody>${list.map((j, i) => {
+    const d = j.detail || {}, r = rows.find(x => normJob(x.JOB_NO) === j.key), pos = r ? `${r.RACK}|${r.SIDE}|${r.FLOOR}|${String(r.CELL).toUpperCase()}` : '';
+    return `<tr data-t10pos="${esc(pos)}" data-hjob="${esc(j.key)}" tabindex="0"><td class="n">${i + 1}</td><td><b>${esc(j.jobNo)}</b>${holdData[j.key] ? ' <span class="hold-tag">🔒 HOLD</span>' : ''}</td><td>${esc(d["Product"] || (r && r.PRODUCT) || jobProduct(j) || "-")}</td><td class="n">${fmt(j.qty)}</td><td><div class="loc-tags">${j.locationsArr.slice(0, 2).map(l => `<span class="loc-tag">${esc(l)}</span>`).join('')}${j.locationsArr.length > 2 ? `<span class="loc-tag">+${j.locationsArr.length - 2}</span>` : ''}</div></td><td>${esc(d['Requester Name'] || '-')}</td><td><span class="aging-pill ${ageCls(j.days)}">${j.days} วัน</span></td><td>${d['Test Status'] ? `<span class="status-pill">${esc(d['Test Status'])}</span>` : '-'}</td></tr>`;
+  }).join('')}</tbody></table></div>`;
+}
+const openT10 = e => { const tr = e.target.closest('tr[data-t10pos]'); if (tr && tr.dataset.t10pos) openPos(...tr.dataset.t10pos.split('|')); };
+if ($('ovcTop10')){
+  $('ovcTop10').addEventListener('click', openT10);
+  $('ovcTop10').addEventListener('keydown', e => { if (e.key === 'Enter') openT10(e); });
+}
+function renderOverviewCharts(rows){
+  if (!$('ovCharts')) return;
+  /* 1 · each rack side against its capacity */
+  const sideCap = FLOORS.length * CELLS.length * LIMIT;
+  const sides = RACK_SIDES.map(s => { const [rk, sd] = s.split('-'); const v = sumQty(rows.filter(r => r.RACK === rk && r.SIDE === sd)); const pct = Math.round(v / sideCap * 100);
+    return { label: `${rk}-${sd}`, v, c: OVC_COL[rk] || 'var(--info)', vt: `${fmt(v)} · ${pct}%`, tip: `Rack ${rk} ฝั่ง ${sd}: ${fmt(v)} / ${fmt(sideCap)} ชิ้น (${pct}%)` }; });
+  $('ovcSide').innerHTML = hbarsHTML(sides, sideCap, 'ชิ้น');
+  /* 2 · how long the jobs have been in the store (by Received Date) */
+  const ages = storeJobs(rows).map(j => daysBetween(parseFlexibleDate(j.detail && j.detail['Received Date'])));
+  const bins = AGE_BINS.map(b => ({ ...b, v: ages.filter(b.ok).length }));
+  const aMax = Math.max(1, ...bins.map(b => b.v));
+  $('ovcAge').innerHTML = `<div class="vcols">${bins.map(b => `<div class="vc" title="${esc(b.t)}: ${b.v} Job"><b>${b.v}</b><span class="vc-t"><i style="height:${b.v ? Math.max(3, b.v / aMax * 100).toFixed(1) : 0}%;background:${b.c}"></i></span><small>${esc(b.t)}</small></div>`).join('')}</div>
+    <p class="hint-small">${ages.length} Job ตามตัวกรอง${bins[2].v ? ` · <b class="ovc-bad">${bins[2].v} Job ค้าง ≥ 14 วัน</b>` : ''}</p>`;
+  /* 3 · trend of the whole store + KPI sparklines */
+  $('ovcTrend').innerHTML = ovcTrendHTML();
+  const h = ovcHistory();
+  sparkline('spA', h && h.A); sparkline('spB', h && h.B); sparkline('spTotal', h && h.total); sparkline('spJobs', h && h.jobs); sparkline('spOver', h && h.over);
+  const act = kpiFilterActive();
+  document.querySelectorAll('.kpi[data-kf]').forEach(k => k.classList.toggle('kf-on', k.dataset.kf === act));
+  /* 4 · 5 · shares by Product and by Type */
+  $('ovcProduct').innerHTML = donutHTML(rows, r => String(r.PRODUCT || '').trim().toUpperCase() || 'ไม่ระบุ');
+  $('ovcType').innerHTML = donutHTML(rows, r => String(r.TYPE || '').trim().toUpperCase() || 'ไม่ระบุ');
+  /* 6 · Top 10 oldest */
+  $('ovcTop10').innerHTML = top10HTML(rows);
+}
+
+/* ===================== HOVER CARD (2026-12-16, same idea as HSA MRB STORAGE) =====================
+   Point at a position on the 2D map or a Top 10 row: a floating card shows what is in it, without a click.
+   The element's own title is hidden while the card is up and put back afterwards. */
+const hcEl = (() => { const d = document.createElement('div'); d.id = 'hoverCard'; d.className = 'hover-card'; d.hidden = true; d.setAttribute('role', 'tooltip'); document.body.appendChild(d); return d; })();
+let hcCur = null, hcTitle = null;
+const hcAge = days => days === null ? '<span class="aging-pill ag-none">ไม่มีวันรับ</span>' : `<span class="aging-pill ${days >= 14 ? 'ag-over' : days >= 7 ? 'ag-warn' : 'ag-ok'}">${days} วัน</span>`;
+function hcPosHTML(key){
+  const [rk, sd, f, c] = key.split('|');
+  const pr = positionRows(tm.active ? rowsAt(tm.T) : store, rk, sd, f, c), qty = sumQty(pr), st = getStatus(qty);
+  const rowsH = pr.slice().sort((a, b) => num(b.QUANITY) - num(a.QUANITY)).slice(0, 12).map(r => {
+    const d = jobOf(r.JOB_NO) || {}, days = daysBetween(parseFlexibleDate(d['Received Date']));
+    return `<tr class="${isHeld(r.JOB_NO) ? 'held' : ''}"><td><b>${esc(r.JOB_NO || '-')}</b>${isHeld(r.JOB_NO) ? ' <span class="hc-hold">🔒 HOLD</span>' : ''}</td><td>${esc(r.TYPE || '-')}</td><td>${esc(r.PRODUCT || '-')}</td><td class="c"><b>${fmt(num(r.QUANITY))}</b><small class="sub">SN ${Object.values(serials).filter(s => s.job === normJob(r.JOB_NO) && s.pos === key && snInStore(s)).length}</small></td><td>${esc(d['Requester Name'] || '-')}</td><td>${hcAge(days)}</td><td>${esc(d['Test Status'] || '-')}</td></tr>`;
+  }).join('');
+  return `<div class="hc-h"><b>${rk}-${sd} · ชั้น ${f} · ${c}</b><span><span class="badge ${st}">${statusText(st)}</span> <span class="hc-n">${qty} / ${LIMIT} ชิ้น</span></span></div>
+    <div class="hc-s">โซน <b>${esc(zoneText(key)) || '-'}</b> · ${new Set(pr.map(r => normJob(r.JOB_NO)).filter(Boolean)).size} Job</div>
+    ${pr.length ? `<table class="hc-t"><thead><tr><th>Job No.</th><th>Type</th><th>Product</th><th>Qty</th><th>Owner</th><th>อายุ</th><th>Test Status</th></tr></thead><tbody>${rowsH}</tbody></table>${pr.length > 12 ? `<div class="hc-more">+${pr.length - 12} แถว</div>` : ''}` : '<div class="hc-more">ช่องว่าง</div>'}
+    <div class="hc-f">คลิกเพื่อเปิดรายละเอียดช่อง</div>`;
+}
+function hcJobHTML(k){
+  const j = storeJobs(store).find(x => x.key === k); if (!j) return '';
+  const d = j.detail || {}, h = holdData[k], days = daysBetween(parseFlexibleDate(d['Received Date']));
+  const f = (t, v) => v ? `<dt>${t}</dt><dd>${v}</dd>` : '';
+  return `<div class="hc-h"><b>${esc(j.jobNo)}</b><span>${h ? '<span class="hc-hold">🔒 HOLD</span> ' : ''}${d['Test Status'] ? `<span class="status-pill">${esc(d['Test Status'])}</span>` : ''}</span></div>
+    <dl class="hc-d">${f('Product', esc(jobProduct(j) || ''))}${f('Owner', esc(d['Requester Name'] || ''))}${f('Qty', `<b>${fmt(j.qty)}</b> ชิ้น`)}${f('ตำแหน่ง', esc(j.locations))}${f('Tester', esc(j.testers ? j.testers.split(', ').map(testerTxt).join(', ') : ''))}${f('อายุ', `${hcAge(days)} <small class="sub">รับ ${esc(d['Received Date'] ? fmtDate(parseFlexibleDate(d['Received Date'])) : '-')}</small>`)}${f('Description', esc(d['Description'] || ''))}${h ? f('Hold', `${esc(h.reason || '')} <small class="sub">โดย ${esc(h.by || '-')}</small>`) : ''}</dl>`;
+}
+function hcHide(){ hcEl.hidden = true; if (hcTitle){ hcTitle.el.setAttribute('title', hcTitle.t); hcTitle = null; } hcCur = null; }
+function hcPlace(e){ const w = hcEl.offsetWidth, h = hcEl.offsetHeight; let x = e.clientX + 18, y = e.clientY + 16; if (x + w > innerWidth - 8) x = Math.max(8, e.clientX - 18 - w); if (y + h > innerHeight - 8) y = Math.max(8, innerHeight - h - 8); hcEl.style.left = x + 'px'; hcEl.style.top = y + 'px'; }
+document.addEventListener('mouseover', e => {
+  const t = e.target.closest && e.target.closest('#rackMap [data-pos], [data-hjob]');
+  if (!t){ if (hcCur) hcHide(); return; }
+  if (t === hcCur) return;
+  hcHide();
+  const html = t.dataset.pos ? hcPosHTML(t.dataset.pos) : hcJobHTML(t.dataset.hjob);
+  if (!html) return;
+  if (t.hasAttribute('title')){ hcTitle = { el: t, t: t.getAttribute('title') }; t.removeAttribute('title'); }
+  const host = t.closest('dialog[open]') || document.body; if (hcEl.parentNode !== host) host.appendChild(hcEl);
+  hcCur = t; hcEl.innerHTML = html; hcEl.hidden = false; hcPlace(e);
+});
+document.addEventListener('mousemove', e => { if (hcCur) hcPlace(e); }, { passive: true });
+document.addEventListener('scroll', () => { if (hcCur) hcHide(); }, { passive: true, capture: true });
+document.addEventListener('mousedown', () => { if (hcCur) hcHide(); });
+
 /* ===================== RACK MAP ===================== */
 function cellHTML(rows, rack, side, f, cell){
   const pr = positionRows(rows, rack, side, f, cell);
@@ -893,7 +1075,7 @@ function renderJobsTable(){
     const tester = h ? (tSet.length ? `<span class="status-pill">${esc(tSet.map(testerTxt).join(', '))}</span>` : '-')
       : `<select class="job-edit" data-jtester="${esc(x.key)}">${tNow === '*' ? `<option value="*" selected>หลายเครื่อง: ${esc(tSet.map(testerTxt).join(', '))}</option>` : ''}${['', ...TESTERS].map(t => `<option value="${t}" ${t === tNow ? 'selected' : ''}>${t ? esc(testerTxt(t)) : 'ไม่ระบุ'}</option>`).join('')}</select>`;
     return `<tr class="${h ? 'held' : ''}">
-      <td><b>${esc(x.jobNo)}</b></td>
+      <td><b>${esc(x.jobNo)}</b> ${(() => { const n = snLiveOfJob(x.key).length; return `<button type="button" class="sn-btn ${n && n >= x.qty ? 'full' : n ? 'part' : ''}" data-snjob="${esc(x.key)}" title="HSA Serial ของ Job นี้ · ตำแหน่ง ถาด ช่อง">SN ${n}/${x.qty}</button>`; })()}</td>
       <td><button type="button" class="hold-btn ${h ? 'on' : ''}" data-hold="${esc(x.key)}" title="${h ? esc(`Hold โดย ${h.by} · ${h.reason} · กดเพื่อปลด`) : 'ติด Hold: ห้าม Scrap / ห้ามหยิบออก'}">${h ? '🔒 HOLD' : 'ติด Hold'}</button></td>
       <td>${edit('Requester Name', d && d['Requester Name'], d ? 'ใส่ชื่อ Owner' : 'ไม่พบใน Job Detail · ใส่ชื่อ')}</td>
       <td>${edit('Product', jobProduct(x), 'Product')}</td>
@@ -1113,7 +1295,7 @@ function resetData(){
 }
 
 /* ===================== ADD WORK (receive into store) ===================== */
-const TRAY_CAP = { IM:8, FOF:32 };
+const TRAY_CAP = { IM:8, FOF:36 };
 const fPos = () => [$('fRack').value, $('fSide').value, $('fFloor').value, $('fCell').value];
 function initAddForm(){
   const opt = (id, list) => { $(id).innerHTML = list.map(([v, t]) => `<option value="${v}">${t}</option>`).join(''); };
@@ -1169,6 +1351,7 @@ function updateAddForm(){
     ${zWhy ? `<span class="cap over">⛔ ผิดโซน: ${esc(zWhy)}</span>` : `<span class="cap ${slot.full ? 'over' : 'slot'}">${slot.full ? '⛔ ' : '▦ '}${esc(slot.text)}</span>${slot.full ? '' : slotPic(key, add ? traysOf(add, $('fType').value || 'OTHER') : 1)}`}`;
   /* a wrong zone stays clickable: submitAdd blocks it and counts one prevented mistake per attempt */
   $('fSubmit').disabled = after > LIMIT || slot.full;
+  renderFormPlace();
   if (after > LIMIT && add) kzBlock('over', `${rk}-${sd}-${f}-${cell}`);
   $('statusList').innerHTML = [...new Set(Object.values(jobs).map(j => j['Test Status']).filter(Boolean))].map(s => `<option value="${esc(s)}">`).join('');
   const prods = [...new Set(store.map(r => r.PRODUCT).filter(Boolean))].sort();
@@ -1254,6 +1437,7 @@ function prefillAdd(pos){
 }
 function submitAdd(e){
   e.preventDefault();
+  if (fSn.list.length > Math.floor(num($('fQty').value))) $('fQty').value = fSn.list.length;
   const job = $('fJob').value.trim(), item = $('fItem').value.trim(), qty = Math.floor(num($('fQty').value));
   const miss = [!job && 'Job No.', !item && 'Type', !(qty > 0) && 'จำนวน'].filter(Boolean);
   if (miss.length){ showToast('กรอกข้อมูลไม่ครบ', `ต้องใส่ ${miss.join(', ')}`, 'error'); (!job ? $('fJob') : !item ? $('fItem') : $('fQty')).focus(); return; }
@@ -1294,6 +1478,11 @@ function submitAdd(e){
     holdData[k] = { by: editor() || '-', reason: holdReason, at: new Date().toISOString() };
     holdEvent('hold', k, { by: editor() || '-', reason: holdReason });
   }
+  /* HSA Serial scanned in the form: each gets this row's tray + pocket */
+  const snBad = fSn.list.map(x => [x, snCheckNew(x)]).filter(x => x[1]);
+  const snStart = rowTrayStart(row), snAt = fSn.at;
+  const snSaved = addSerials(row, fSn.list.filter(x => !snBad.some(b => b[0] === x)), sn => snAt[sn] && { tray: snStart + snAt[sn].r, pk: snAt[sn].pk });
+  fSn.list = []; fSn.at = {}; fSn.target = null; renderFormSn();
   logCtx = { src:'form' };
   saveAll(false);
   lightPut(zKey, row);   /* guide light on screen: this position is highlighted until the tray is placed */
@@ -1302,11 +1491,316 @@ function submitAdd(e){
   $('fSuggest').hidden = true;
   buildFilterBar(); buildJobFilterBar(); renderAll();
   showToast(`เพิ่มงานเข้า Store แล้ว${isHeld(k) ? ' · 🔒 HOLD' : ''}`, `${job} · ${item} · ${qty} ชิ้น → ${rk}-${sd} ชั้น ${f} ${cell} (${cur + qty}/${LIMIT}) · ${zSlot.text}${walking ? ` · พนักงาน ${tester} กำลังถือไปวางในวิว 3D` : ''}`);
+  if (snBad.length) showToast('มี SN ที่รับไม่ได้', snBad.map(x => x[1]).join(' · '), 'error');
+  if (snSaved.length < qty) setTimeout(() => showToast(`⚠ ยิง HSA Serial ไม่ครบ · ${snSaved.length} / ${qty}`, `${job} ยังขาด ${qty - snSaved.length} ตัว · ยิงเพิ่มได้ที่ Jobs → ปุ่ม SN ของ Job นี้`, 'warn'), 400);
   ['fItem', 'fQty', 'fRemark', 'fHoldReason'].forEach(id => { $(id).value = ''; });
   $('fHold').checked = false; $('fHoldReason').hidden = true;
   updateAddForm(); jobHint();
   $('fItem').focus();
 }
+
+/* ===================== HSA SERIAL (2026-12-16, like HSA MRB STORAGE) =====================
+   Shared key resSerialV1 = { SN: { sn, job (normalised), jobNo, pos 'A|L|1|IN', tray (1-based tray number in that position,
+   counted the same way as the tray picture: stacks left→right, trays bottom→up), pk (pocket in the tray), kind IM/FOF/OTHER,
+   rowId, inAt, inBy, outAt?, outBy?, why? } }.
+   User choices: scanned while receiving (not required; a warning if fewer than Qty, more can be scanned later from Jobs → SN),
+   position = shelf position + tray + pocket, and SNs leave one by one (each takes 1 piece off its row).
+   An SN counts as "in the store" while it has no outAt AND its job still has a row at its position, so Undo / Reset / Import
+   never leave a ghost: the SN simply shows as "not on the shelf any more". */
+let serials = readJSON('resSerialV1', {});
+const saveSerials = () => { try { localStorage.setItem('resSerialV1', JSON.stringify(serials)); } catch { showToast('บันทึก HSA Serial ไม่ได้', 'พื้นที่ในเบราว์เซอร์เต็ม', 'error'); } };
+const cleanSn = v => String(v || '').trim().toUpperCase().replace(/\s+/g, '');
+const SN_RE = /^[A-Z0-9][A-Z0-9\-_.\/]{3,39}$/;
+const POCKETS = { IM:8, FOF:36, OTHER:8 };
+const POCKET_COLS = { IM:4, FOF:4, OTHER:4 };
+const rowPos = r => `${r.RACK}|${r.SIDE}|${r.FLOOR}|${String(r.CELL).toUpperCase()}`;
+const snRowOf = s => store.find(r => r._id === s.rowId && normJob(r.JOB_NO) === s.job) || store.find(r => normJob(r.JOB_NO) === s.job && rowPos(r) === s.pos) || null;
+const snInStore = s => !s.outAt && !!snRowOf(s);
+const snOfJob = k => Object.values(serials).filter(s => s.job === k);
+const snLiveOfJob = k => snOfJob(k).filter(snInStore);
+const trayWhere = n => n ? `ตั้ง ${Math.floor((n - 1) / TRAYS_PER_STACK) + 1} · ถาด ${(n - 1) % TRAYS_PER_STACK + 1} จากล่าง` : 'ไม่ทราบถาด';
+const snLocTxt = s => `${keyTxt(s.pos)}${s.tray ? ` · ถาด #${s.tray} · ช่อง ${s.pk}` : ''}`;
+/* ---------- real tray pictures (user 2026-12-16, like HSA MRB STORAGE): seen from above, one HSA drawn in each pocket ----------
+   IM = 1 layer of 2 rows × 4 = 8 · FOF = one set of 3 layers, 12 pockets each (3×4) = 36 (user 2026-12-16; first draft by Claude was 32
+   at the user's request; change TRAY_LAYOUT if the real tray differs, the totals must match POCKETS).
+   Pockets of a row: units with an SN sit where they were scanned; units without an SN yet ("ghost", grey) fill the first
+   empty pockets, so a tray always shows the real quantity. */
+const HSA_SVG = '<svg class="hsa" viewBox="0 0 40 64" aria-hidden="true"><path d="M11 53Q20 62 29 53L29 57Q20 66 11 57Z" fill="#59656e"/><path d="M27 48C34 46 35 38 32.5 29" stroke="#c98a3a" stroke-width="2.2" fill="none" stroke-linecap="round"/><path d="M15 47L18.4 10H21.6L25 47Z" fill="#d3dae0" stroke="#7d8992" stroke-width=".8"/><path d="M18.7 38L19.4 22H20.6L21.3 38Z" fill="#8d99a2"/><rect x="18" y="4.5" width="4" height="5.5" rx=".7" fill="#39424a"/><circle cx="20" cy="50" r="7.5" fill="#bcc5cc" stroke="#7d8992" stroke-width=".8"/><circle cx="20" cy="50" r="3" fill="#6b7680"/></svg>';
+const TRAY_LAYOUT = { IM: [[2, 4]], FOF: [[3, 4], [3, 4], [3, 4]], OTHER: [[2, 4]] };
+const layoutOf = k => TRAY_LAYOUT[k] || TRAY_LAYOUT.OTHER;
+const jobAc = (() => { const m = new Map(); return k => { if (!m.has(k)) m.set(k, DN_PALETTE[m.size % DN_PALETTE.length]); return m.get(k); }; })();
+/* every tray of a position, in tray-number order: { key, n, kind, rowId, cells[pocket-1] = null | { sn?, ghost?, job, jobNo } } */
+function posTrayModel(key){
+  const [rk, sd, f, c] = key.split('|'), out = []; let start = 0;
+  for (const r of positionRows(store, rk, sd, f, c)){
+    const kind = trayKind(r), per = POCKETS[kind], nT = Math.max(1, traysOf(r.QUANITY, kind)), jk = normJob(r.JOB_NO);
+    const ts = []; for (let t = 1; t <= nT; t++) ts.push({ key, n: start + t, kind, rowId: r._id, cells: Array(per).fill(null) });
+    let withSn = 0;
+    Object.values(serials).forEach(s => {
+      if (s.job !== jk || s.pos !== key || !s.tray || !s.pk || s.tray <= start || s.tray > start + nT || !snInStore(s)) return;
+      const T = ts[s.tray - start - 1]; if (s.pk > per || T.cells[s.pk - 1]) return;
+      T.cells[s.pk - 1] = { sn: s.sn, job: jk, jobNo: r.JOB_NO }; withSn++;
+    });
+    let left = num(r.QUANITY) - withSn;
+    for (const T of ts) for (let i = 0; i < per && left > 0; i++) if (!T.cells[i]){ T.cells[i] = { ghost: true, job: jk, jobNo: r.JOB_NO }; left--; }
+    out.push(...ts); start += nT;
+  }
+  return out;
+}
+/* o: mine (job key: others dimmed) · hit (SN to mark) · pick (empty / no-SN pockets clickable) · target {key, n, pk} · open (click = SN window of that job) */
+function trayPicHTML(T, o = {}){
+  const L = layoutOf(T.kind); let i = 0;
+  const layers = L.map(([rows, cols], li) => {
+    let cells = '';
+    for (let k = 0; k < rows * cols; k++){
+      const c = T.cells[i], pk = ++i;
+      const tgt = o.target && o.target.key === T.key && o.target.n === T.n && o.target.pk === pk ? ' hi' : '';
+      const pick = o.pick && (!c || (c.ghost && (!o.mine || c.job === o.mine))) ? ' pick' : '';
+      const at = `data-key="${esc(T.key)}" data-tray="${T.n}" data-pk="${pk}" data-row="${esc(T.rowId || '')}"`;
+      if (!c){ cells += `<div class="pk free${tgt}${pick}" ${at} title="ช่อง ${pk} · ว่าง"><i>${pk}</i></div>`; continue; }
+      const cls = `${c.ghost ? 'ghost' : 'full'}${o.mine ? (c.job === o.mine ? ' mine' : ' other') : ''}${c.job && holdData[c.job] ? ' held' : ''}${c.sn && c.sn === o.hit ? ' hit' : ''}`;
+      const tip = c.sn ? `ช่อง ${pk} · ${c.sn} · ${c.jobNo}` : `ช่อง ${pk} · ${c.jobNo || ''} · ยังไม่ได้ยิง SN`;
+      const open = o.open && c.job ? ` data-snjob="${esc(c.job)}"${c.sn ? ` data-snhit="${esc(c.sn)}"` : ''}` : '';
+      cells += `<div class="pk ${cls}${tgt}${pick}" ${at}${open} style="--ac:${jobAc(c.job || '')}" title="${esc(tip)}"><i>${pk}</i>${HSA_SVG}<b>${c.sn ? esc(c.sn.slice(-5)) : c.fresh ? 'ใหม่' : '–'}</b></div>`;
+    }
+    return `<div class="rt-layer">${L.length > 1 ? `<span class="rt-ln">ชั้นถาด ${li + 1}</span>` : ''}<div class="rt-grid" style="--cols:${cols}">${cells}</div></div>`;
+  });
+  return `<figure class="rtray ${String(T.kind).toLowerCase()}"><figcaption>ถาด #${T.n} <small>${esc(T.kind)} · ${trayWhere(T.n)}</small></figcaption><div class="rt-body">${layers.join('')}</div></figure>`;
+}
+/* first tray of a row inside its position = trays of the rows before it (same order as the tray picture) */
+function rowTrayStart(row){
+  const [rk, sd, f, c] = rowPos(row).split('|'); let n = 0;
+  for (const r of positionRows(store, rk, sd, f, c)){ if (r === row || r._id === row._id) break; n += traysOf(r.QUANITY, trayKind(r)); }
+  return n;
+}
+/* next free pocket of a row's trays; null when every pocket of its trays already has an SN */
+function nextPocket(row, taken){
+  const kind = trayKind(row), per = POCKETS[kind], start = rowTrayStart(row), nT = Math.max(1, traysOf(row.QUANITY, kind)), pos = rowPos(row);
+  const used = new Set(Object.values(serials).filter(s => s.pos === pos && snInStore(s) && s.tray).map(s => `${s.tray}:${s.pk}`));
+  (taken || []).forEach(x => used.add(x));
+  for (let t = 1; t <= nT; t++) for (let p = 1; p <= per; p++){ const k = `${start + t}:${p}`; if (!used.has(k)) return { tray: start + t, pk: p, kind }; }
+  return null;
+}
+function addSerials(row, list, placeOf){
+  const taken = [], now = new Date().toISOString(), out = [];
+  for (const sn of list){
+    /* placeOf(sn) = a pocket chosen by hand {tray, pk}, else the next free pocket of the row */
+    const want = placeOf && placeOf(sn), free = want && !taken.includes(`${want.tray}:${want.pk}`) && !Object.values(serials).some(s => s.pos === rowPos(row) && s.tray === want.tray && s.pk === want.pk && snInStore(s));
+    const at = free ? { tray: want.tray, pk: want.pk } : nextPocket(row, taken); if (at) taken.push(`${at.tray}:${at.pk}`);
+    serials[sn] = { sn, job: normJob(row.JOB_NO), jobNo: row.JOB_NO, pos: rowPos(row), tray: at ? at.tray : null, pk: at ? at.pk : null, kind: trayKind(row), rowId: row._id, inAt: now, inBy: editor() || '-' };
+    out.push(serials[sn]);
+  }
+  saveSerials();
+  return out;
+}
+/* is this SN already in the store (a second scan of the same unit)? */
+function snCheckNew(sn){
+  if (!SN_RE.test(sn)) return 'รูปแบบ SN ไม่ถูกต้อง (ตัวอักษร/ตัวเลข 4–40 ตัว)';
+  const s = serials[sn]; if (s && snInStore(s)) return `${sn} อยู่ใน Store แล้ว · ${s.jobNo} · ${snLocTxt(s)}`;
+  return '';
+}
+
+/* ---------- receiving form: scan SNs one by one ---------- */
+var fSn = { list: [], at: {}, target: null, plan: null };   /* var: updateAddForm may draw before this line runs */
+function renderFormSn(){
+  const qty = Math.floor(num($('fQty').value)), n = fSn.list.length;
+  $('fSnCount').className = `sn-count ${!n ? '' : qty && n < qty ? 'warn' : 'ok'}`;
+  $('fSnCount').innerHTML = n ? `ยิงแล้ว <b>${n}</b>${qty ? ` / ${qty}` : ''} ตัว${qty && n < qty ? ` · ยังขาด ${qty - n}` : qty && n === qty ? ' · ครบ ✓' : ''}` : '';
+  $('fSnChips').innerHTML = fSn.list.map(sn => `<span class="sn-chip">${esc(sn)}<button type="button" data-fsndel="${esc(sn)}" aria-label="เอา ${esc(sn)} ออก">✕</button></span>`).join('');
+  renderFormPlace();
+}
+$('fSn').addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const sns = String($('fSn').value).split(/[\s,;]+/).map(cleanSn).filter(Boolean); $('fSn').value = '';
+  for (const sn of sns){
+    if (fSn.list.includes(sn)){ beep(); showToast('ยิงซ้ำ', `${sn} อยู่ในรายการแล้ว`, 'warn'); continue; }
+    const bad = snCheckNew(sn); if (bad){ beep(); showToast('รับ SN นี้ไม่ได้', bad, 'error'); continue; }
+    fSn.list.push(sn);
+    if (fSn.target){ fSn.at[sn] = fSn.target; fSn.target = null; }
+  }
+  /* more SNs than the quantity typed: the quantity follows the scans */
+  if (fSn.list.length > Math.floor(num($('fQty').value))){ $('fQty').value = fSn.list.length; $('fQty').dispatchEvent(new Event('input', { bubbles: true })); }
+  renderFormSn();
+});
+$('fSnChips').addEventListener('click', e => { const b = e.target.closest('[data-fsndel]'); if (!b) return; fSn.list = fSn.list.filter(x => x !== b.dataset.fsndel); delete fSn.at[b.dataset.fsndel]; renderFormSn(); });
+$('fQty').addEventListener('input', renderFormSn);
+$('addForm').addEventListener('reset', () => { fSn.list = []; fSn.at = {}; fSn.target = null; setTimeout(renderFormSn, 0); });
+/* the trays this new row will use: SNs scanned so far where they will sit, the rest of the quantity as "ใหม่";
+   clicking an empty pocket chooses where the next scanned SN goes (like MRB Scan In) */
+function formPlan(){
+  const [rk, sd, f, c] = fPos(), key = `${rk}|${sd}|${f}|${c}`;
+  const kind = $('fType').value || 'OTHER', per = POCKETS[kind];
+  const qty = Math.max(Math.floor(num($('fQty').value)), fSn.list.length, 1), nT = Math.max(1, traysOf(qty, kind));
+  const start = RACK_SIDES.includes(`${rk}-${sd}`) ? posTrayModel(key).length : 0;
+  const used = new Set(), ok = a => a && a.r <= nT && a.pk <= per && !used.has(`${a.r}:${a.pk}`);
+  for (const sn of fSn.list){ if (ok(fSn.at[sn])) used.add(`${fSn.at[sn].r}:${fSn.at[sn].pk}`); else delete fSn.at[sn]; }
+  for (const sn of fSn.list) if (!fSn.at[sn]){
+    let done = false;
+    for (let r = 1; r <= nT && !done; r++) for (let p = 1; p <= per && !done; p++) if (!used.has(`${r}:${p}`)){ fSn.at[sn] = { r, pk: p }; used.add(`${r}:${p}`); done = true; }
+  }
+  if (fSn.target && !ok(fSn.target)) fSn.target = null;
+  const job = normJob($('fJob').value.trim()) || '-', jobNo = $('fJob').value.trim() || '-';
+  const trays = []; for (let r = 1; r <= nT; r++) trays.push({ key, n: start + r, kind, rowId: '', cells: Array(per).fill(null) });
+  for (const sn of fSn.list){ const a = fSn.at[sn]; if (a) trays[a.r - 1].cells[a.pk - 1] = { sn, job, jobNo, fresh: true }; }
+  let left = qty - fSn.list.length;
+  for (const T of trays) for (let i = 0; i < per && left > 0; i++) if (!T.cells[i]){ T.cells[i] = { ghost: true, fresh: true, job, jobNo }; left--; }
+  return { key, kind, start, nT, trays };
+}
+function renderFormPlace(){
+  if (!fSn || !$('fSnPlace')) return;
+  if (!Math.floor(num($('fQty').value)) && !fSn.list.length){ $('fSnPlace').innerHTML = ''; fSn.plan = null; return; }
+  const P = fSn.plan = formPlan(), show = P.trays.slice(0, 6);
+  const tgt = fSn.target ? { key: P.key, n: P.start + fSn.target.r, pk: fSn.target.pk } : null;
+  $('fSnPlace').innerHTML = `<div class="sp-head"><b>ภาพถาดที่จะวาง</b><span>${esc(keyTxt(P.key))} · ${P.nT} ถาด ${esc(P.kind)} · มองจากด้านบน</span>
+      <small>${tgt ? `👉 SN ตัวถัดไปจะลงถาด #${tgt.n} ช่อง ${tgt.pk}` : 'คลิกช่องในถาด = เลือกช่องให้ SN ตัวถัดไป'}</small></div>
+    <div class="rt-row">${show.map(T => trayPicHTML(T, { pick: true, target: tgt, hit: fSn.list[fSn.list.length - 1] })).join('')}${P.trays.length > show.length ? `<div class="rt-more">+${P.trays.length - show.length} ถาด</div>` : ''}</div>`;
+}
+$('fSnPlace').addEventListener('click', e => {
+  const c = e.target.closest('.pk.pick'); if (!c || !fSn.plan) return;
+  const r = Number(c.dataset.tray) - fSn.plan.start, pk = Number(c.dataset.pk);
+  fSn.target = fSn.target && fSn.target.r === r && fSn.target.pk === pk ? null : { r, pk };
+  renderFormPlace(); $('fSn').focus();
+});
+['fType', 'fRack', 'fSide', 'fFloor', 'fCell', 'fJob'].forEach(id => $(id).addEventListener('change', renderFormPlace));
+
+/* ---------- one job: every SN with its position, tray and pocket; scan more in ---------- */
+let snDlgJob = '';
+let snTarget = null;   /* {key, n, pk, rowId}: pocket chosen by hand in the SN window for the next scan */
+function openSnJob(k, hit){
+  snDlgJob = k;
+  renderSnJob(hit);
+  if (!$('snDialog').open) $('snDialog').showModal();
+  setTimeout(() => $('snAddInput') && $('snAddInput').focus(), 50);
+}
+function renderSnJob(hit){
+  const k = snDlgJob, rows = store.filter(r => normJob(r.JOB_NO) === k), all = snOfJob(k);
+  const live = all.filter(snInStore), qty = sumQty(rows), held = !!holdData[k];
+  const jobNo = (rows[0] && rows[0].JOB_NO) || (all[0] && all[0].jobNo) || k;
+  $('snTitle').textContent = jobNo;
+  $('snEyebrow').textContent = `HSA Serial ของ Job · ${rows.length ? `${fmt(qty)} ชิ้นใน Store` : 'ไม่อยู่ใน Store แล้ว'}${held ? ' · 🔒 HOLD' : ''}`;
+  if (snTarget && !rows.some(r => r._id === snTarget.rowId)) snTarget = null;
+  const trayHTML = [...new Set(rows.map(rowPos))].map(key => { const ts = posTrayModel(key).filter(T => T.cells.some(c => c && c.job === k)); return ts.length ? `<div class="sn-pos"><div class="sub">${esc(keyTxt(key))}</div><div class="rt-row">${ts.map(T => trayPicHTML(T, { mine: k, hit, pick: !held, target: snTarget })).join('')}</div></div>` : ''; }).join('');
+  const stTxt = s => s.outAt ? `<span class="sn-st out">ออกแล้ว · ${esc(s.why || '-')}</span><small class="sub">${esc(fmtStamp(s.outAt))} · ${esc(s.outBy || '-')}</small>` : snInStore(s) ? '<span class="sn-st in">อยู่ใน Store</span>' : '<span class="sn-st gone">ไม่อยู่ในช่องเดิมแล้ว</span>';
+  const sorted = all.slice().sort((a, b) => !!a.outAt - !!b.outAt || a.pos.localeCompare(b.pos) || (a.tray || 0) - (b.tray || 0) || (a.pk || 0) - (b.pk || 0));
+  $('snBody').innerHTML = `
+    <div class="dlg-stats">
+      <div class="dlg-stat"><span>Qty ใน Store</span><b>${fmt(qty)}</b></div>
+      <div class="dlg-stat"><span>ยิง SN แล้ว</span><b class="${qty && live.length < qty ? 'warn-t' : ''}">${live.length}${qty ? ` / ${qty}` : ''}</b></div>
+      <div class="dlg-stat"><span>ออกแล้ว</span><b>${all.filter(s => s.outAt).length}</b></div>
+    </div>
+    ${qty && live.length < qty ? `<div class="sn-msg warn">ยังยิง SN ไม่ครบ · ขาด ${qty - live.length} ตัว · ยิงเพิ่มได้ด้านล่าง</div>` : ''}
+    ${rows.length ? `<div class="sn-add">
+      <label>เข้าแถว<select id="snAddRow">${rows.map(r => `<option value="${r._id}">${esc(keyTxt(rowPos(r)))} · ${num(r.QUANITY)} ชิ้น · ${esc(trayKind(r))}</option>`).join('')}</select></label>
+      <label class="grow">ยิง SN เพิ่ม<input id="snAddInput" placeholder="ยิง / พิมพ์ SN แล้วกด Enter" autocomplete="off" spellcheck="false" ${held ? 'disabled title="งานติด HOLD"' : ''} /></label>
+    </div>` : ''}
+    ${trayHTML ? `<div class="sp-head"><b>ภาพถาด</b><span>มองจากด้านบน</span><small>${snTarget ? `👉 SN ตัวถัดไปจะลงถาด #${snTarget.n} ช่อง ${snTarget.pk}` : held ? '' : 'คลิกช่องว่างหรือ HSA สีเทา = เลือกช่องให้ SN ตัวถัดไป'}</small></div><div class="sn-trays">${trayHTML}</div>
+      <div class="rt-legend"><span><i class="mine"></i>มี SN</span><span><i class="gh"></i>ยังไม่ได้ยิง SN</span><span><i class="oth"></i>Job อื่นในถาดเดียวกัน</span><span><i class="fr"></i>ว่าง</span></div>` : ''}
+    <div class="table-wrap sn-table"><table><thead><tr><th>HSA Serial</th><th>ตำแหน่ง</th><th>ถาด</th><th>ช่องในถาด</th><th>รับเข้า</th><th>สถานะ</th></tr></thead><tbody>
+      ${sorted.map(s => `<tr class="${s.sn === hit ? 'hit' : ''}"><td><b class="mono">${esc(s.sn)}</b></td><td>${esc(keyTxt(s.pos))}</td><td>${s.tray ? `#${s.tray} <small class="sub">${trayWhere(s.tray)}</small>` : '-'}</td><td>${s.pk || '-'}</td><td>${esc(fmtStamp(s.inAt))}<small class="sub">${esc(s.inBy || '-')}</small></td><td>${stTxt(s)}</td></tr>`).join('') || '<tr><td colspan="6" class="empty-table">ยังไม่มี HSA Serial ของ Job นี้</td></tr>'}
+    </tbody></table></div>`;
+}
+$('snClose').addEventListener('click', () => $('snDialog').close());
+$('snBody').addEventListener('click', e => {
+  const c = e.target.closest('.pk.pick'); if (!c) return;
+  const n = Number(c.dataset.tray), pk = Number(c.dataset.pk), key = c.dataset.key;
+  snTarget = snTarget && snTarget.key === key && snTarget.n === n && snTarget.pk === pk ? null : { key, n, pk, rowId: c.dataset.row };
+  renderSnJob();
+  if (snTarget && $('snAddRow')) $('snAddRow').value = snTarget.rowId;
+  setTimeout(() => $('snAddInput') && $('snAddInput').focus(), 20);
+});
+$('snBody').addEventListener('keydown', e => {
+  if (e.target.id !== 'snAddInput' || e.key !== 'Enter') return;
+  e.preventDefault();
+  const row = store.find(r => r._id === $('snAddRow').value); if (!row) return;
+  if (isHeld(row.JOB_NO)){ holdBlock(row.JOB_NO, 'ยิง SN เพิ่ม'); return; }
+  const sns = String(e.target.value).split(/[\s,;]+/).map(cleanSn).filter(Boolean); e.target.value = '';
+  const ok = [];
+  for (const sn of sns){
+    const bad = snCheckNew(sn); if (bad){ beep(); showToast('รับ SN นี้ไม่ได้', bad, 'error'); continue; }
+    if (snLiveOfJob(normJob(row.JOB_NO)).filter(s => s.rowId === row._id || s.pos === rowPos(row)).length >= num(row.QUANITY)){ beep(); showToast('SN ครบจำนวนชิ้นของแถวนี้แล้ว', `${keyTxt(rowPos(row))} มี ${num(row.QUANITY)} ชิ้น · ถ้าของจริงมีมากกว่า ให้แก้จำนวนก่อน`, 'warn'); break; }
+    const tg = snTarget && snTarget.rowId === row._id ? snTarget : null; snTarget = null;
+    ok.push(...addSerials(row, [sn], () => tg && { tray: tg.n, pk: tg.pk }));
+  }
+  if (ok.length){ showToast(`เพิ่ม HSA Serial ${ok.length} ตัว`, ok.map(s => `${s.sn} → ${snLocTxt(s)}`).join(' · ')); renderSnJob(ok[ok.length - 1].sn); renderAll(); setTimeout(() => $('snAddInput') && $('snAddInput').focus(), 30); }
+});
+
+/* ---------- scan OUT one by one ---------- */
+const snOut = { list: [] };
+function openSnOut(){ snOut.list = []; renderSnOut(); $('snOutMsg').textContent = ''; $('snOutMsg').className = 'sn-msg'; if (!$('snOutDialog').open) $('snOutDialog').showModal(); setTimeout(() => $('snOutInput').focus(), 50); }
+function renderSnOut(){
+  const jobsN = new Set(snOut.list.map(sn => serials[sn].job)).size;
+  $('snOutList').innerHTML = snOut.list.length ? `<div class="table-wrap sn-table"><table><thead><tr><th>HSA Serial</th><th>Job No.</th><th>ตำแหน่ง</th><th>ถาด / ช่อง</th><th></th></tr></thead><tbody>${snOut.list.map(sn => { const s = serials[sn]; return `<tr><td><b class="mono">${esc(sn)}</b></td><td>${esc(s.jobNo)}</td><td>${esc(keyTxt(s.pos))}</td><td>${s.tray ? `#${s.tray} · ช่อง ${s.pk}` : '-'}</td><td><button type="button" class="mini-btn del" data-snoutdel="${esc(sn)}">เอาออก</button></td></tr>`; }).join('')}</tbody></table></div>` : '<p class="hint-small">ยิง SN ที่จะนำออกทีละตัว · ระบบเช็กว่าอยู่ใน Store และไม่ติด HOLD</p>';
+  $('snOutSum').textContent = snOut.list.length ? `${snOut.list.length} ตัว · ${jobsN} Job` : '';
+  $('snOutGo').disabled = !snOut.list.length;
+  $('snOutGo').textContent = snOut.list.length ? `นำออก ${snOut.list.length} ตัว (${$('snOutWhy').value})` : 'นำออก';
+}
+function snOutMsg(type, text){ $('snOutMsg').className = `sn-msg ${type}`; $('snOutMsg').textContent = text; }
+$('snOutInput').addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const sns = String($('snOutInput').value).split(/[\s,;]+/).map(cleanSn).filter(Boolean); $('snOutInput').value = '';
+  for (const sn of sns){
+    const s = serials[sn];
+    if (snOut.list.includes(sn)){ snOutMsg('warn', `${sn} อยู่ในรายการแล้ว`); continue; }
+    if (!s){ beep(); snOutMsg('bad', `ไม่พบ ${sn} ในระบบ · ยังไม่เคยยิงเข้า`); continue; }
+    if (s.outAt){ beep(); snOutMsg('bad', `${sn} ออกไปแล้วเมื่อ ${fmtStamp(s.outAt)} (${s.why || '-'})`); continue; }
+    if (!snInStore(s)){ beep(); snOutMsg('bad', `${sn} ไม่อยู่ในช่องเดิมแล้ว (${s.jobNo} · ${keyTxt(s.pos)}) · ตรวจสอบใน Jobs → SN`); continue; }
+    if (isHeld(s.jobNo)){ beep(); holdBlock(s.jobNo, 'หยิบออก'); snOutMsg('bad', `${sn} · ${s.jobNo} ติด HOLD · ห้ามหยิบออก`); continue; }
+    snOut.list.push(sn); snOutMsg('ok', `✓ ${sn} · ${s.jobNo} · ${snLocTxt(s)}`);
+  }
+  renderSnOut();
+});
+$('snOutList').addEventListener('click', e => { const b = e.target.closest('[data-snoutdel]'); if (!b) return; snOut.list = snOut.list.filter(x => x !== b.dataset.snoutdel); renderSnOut(); });
+$('snOutWhy').addEventListener('change', renderSnOut);
+$('snOutClear').addEventListener('click', () => { snOut.list = []; renderSnOut(); $('snOutInput').focus(); });
+$('snOutClose').addEventListener('click', () => $('snOutDialog').close());
+$('snOutBtn').addEventListener('click', openSnOut);
+$('snExportBtn').addEventListener('click', () => { $('moreMenu').open = false; exportSerials(); });
+document.addEventListener('click', e => { const b = e.target.closest('[data-snjob]'); if (b){ e.preventDefault(); openSnJob(b.dataset.snjob, b.dataset.snhit); } });
+$('snOutGo').addEventListener('click', () => {
+  const list = snOut.list.filter(sn => serials[sn] && snInStore(serials[sn]) && !isHeld(serials[sn].jobNo));
+  if (!list.length){ renderSnOut(); return; }
+  const why = $('snOutWhy').value;
+  if (!confirm(`นำ HSA Serial ออก ${list.length} ตัว (${why}) ?\nจำนวนชิ้นในแต่ละแถวจะลดลงตามจำนวน SN`)) return;
+  const now = new Date().toISOString(), by = editor() || '-';
+  list.forEach(sn => {
+    const s = serials[sn], row = snRowOf(s);
+    if (row){ row.QUANITY = Math.max(0, num(row.QUANITY) - 1); if (editor()) row.Last_Editor = editor(); }
+    Object.assign(s, { outAt: now, outBy: by, why });
+  });
+  store = store.filter(r => num(r.QUANITY) > 0);
+  saveSerials();
+  logCtx = { src:'snout' };
+  saveAll(false);
+  buildFilterBar(); buildJobFilterBar(); renderAll();
+  showToast(`นำออกแล้ว ${list.length} ตัว`, `${why} · ${[...new Set(list.map(sn => serials[sn].jobNo))].join(', ')}`);
+  snOut.list = []; renderSnOut(); $('snOutInput').focus();
+});
+/* rows taken out with the Pick List: their SNs leave with them */
+function snOutRows(rows, why){
+  const ids = new Set(rows.map(r => r._id)), now = new Date().toISOString(), by = editor() || '-'; let n = 0;
+  Object.values(serials).forEach(s => { if (s.outAt) return; const gone = ids.has(s.rowId) || rows.some(r => normJob(r.JOB_NO) === s.job && rowPos(r) === s.pos);
+    if (gone && !store.some(r => normJob(r.JOB_NO) === s.job && rowPos(r) === s.pos)){ Object.assign(s, { outAt: now, outBy: by, why }); n++; } });
+  if (n) saveSerials();
+  return n;
+}
+/* a job moved to another position (zone fix): its SNs follow; the tray is unknown until scanned again */
+function snFollowMove(jobKey, key){
+  let n = 0; Object.values(serials).forEach(s => { if (s.job === jobKey && !s.outAt && s.pos !== key){ s.pos = key; s.tray = null; s.pk = null; n++; } });
+  if (n) saveSerials();
+}
+function exportSerials(){
+  const cols = ['HSA Serial', 'Job No.', 'Location', 'Tray', 'Tray Where', 'Pocket', 'Tray Kind', 'In At', 'In By', 'Status', 'Out At', 'Out By', 'Out Reason'];
+  const rows = Object.values(serials).sort((a, b) => a.jobNo.localeCompare(b.jobNo) || a.sn.localeCompare(b.sn)).map(s => ({ 'HSA Serial': s.sn, 'Job No.': s.jobNo, 'Location': keyTxt(s.pos), 'Tray': s.tray || '', 'Tray Where': s.tray ? trayWhere(s.tray) : '', 'Pocket': s.pk || '', 'Tray Kind': s.kind || '', 'In At': s.inAt || '', 'In By': s.inBy || '', 'Status': s.outAt ? 'OUT' : snInStore(s) ? 'IN STORE' : 'NOT AT POSITION', 'Out At': s.outAt || '', 'Out By': s.outBy || '', 'Out Reason': s.why || '' }));
+  downloadFile(`resonance_hsa_serial_${stamp()}.csv`, toCSV(cols, rows));
+  showToast('Export HSA Serial แล้ว', `${rows.length} ตัว`);
+}
+window.addEventListener('storage', e => {
+  if (e.key && e.key !== 'resSerialV1') return;
+  serials = readJSON('resSerialV1', {});
+  if ($('snDialog').open) renderSnJob();
+});
 
 /* ===================== POSITION DIALOG ===================== */
 let dlgPos = null;
@@ -1332,6 +1826,9 @@ function renderPosDialog(){
       <div class="dlg-stat"><span>Jobs</span><b>${jobsN}</b></div>
       <div class="dlg-stat"><span>ช่อง ${otherCell} คู่กัน</span><b>${other} <small class="hint-small">/ ${LIMIT}</small></b></div>
     </div>
+    ${rows.length ? (() => { const key = `${rack}|${side}|${floor}|${cell}`, ts = posTrayModel(key), js = [...new Set(rows.map(r => normJob(r.JOB_NO)).filter(Boolean))];
+      return `<div class="pos-trays"><div class="sp-head"><b>ภาพถาดในช่องนี้</b><span>${ts.length} ถาด · มองจากด้านบน</span><small>คลิก HSA = ดู SN ของ Job นั้น</small></div><div class="rt-row">${ts.map(T => trayPicHTML(T, { open: true })).join('')}</div>
+        <div class="rt-legend">${js.map(j => `<span><i style="background:${jobAc(j)}"></i>${esc(j)}</span>`).join('')}<span><i class="gh"></i>ยังไม่ได้ยิง SN</span></div></div>`; })() : ''}
     ${rows.length ? `<div class="table-wrap" style="padding:0;max-height:none"><table><thead><tr><th>Item</th><th>Job No.</th><th>Tester</th><th>Owner</th><th>Test Status</th><th>Days</th><th>Qty</th><th></th></tr></thead><tbody>
       ${rows.map(r => {
         const d = jobOf(r.JOB_NO);
@@ -1436,10 +1933,29 @@ function shiftInfo(now){
   }
   return null;
 }
+/* Seagate fiscal year starts the day after the Friday nearest 30 June (same rule as HSA MRB STORAGE) */
+function fyStart(y){
+  const j30 = new Date(y, 5, 30), dow = j30.getDay();
+  let diff = (5 - dow + 7) % 7; if (diff > 3) diff -= 7;
+  return new Date(y, 5, 30 + diff + 1);
+}
+function fyww(t){
+  const d = new Date(t); d.setHours(0, 0, 0, 0);
+  let y = d.getFullYear(), s = fyStart(y);
+  if (d < s){ y -= 1; s = fyStart(y); }
+  const ww = Math.floor(Math.round((d - s) / 864e5) / 7) + 1;
+  return { fy: `FY${String((y + 1) % 100).padStart(2, '0')}`, ww: `WW${String(ww).padStart(2, '0')}` };
+}
 function renderShift(){
-  const s = shiftInfo();
+  const s = shiftInfo(), w = fyww(Date.now());
   if (three.ready && three.ambience) three.applyShiftLight();
-  $('shiftChip').innerHTML = s ?`<span class="${s.isDay ? 'sun' : 'moon'}"></span><b>กะ ${s.crew}</b> ${s.isDay ? 'เช้า 06–18' : 'ดึก 18–06'} · วันที่ ${s.n}/4` : '-';
+  const sun = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></svg>';
+  const moon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+  const cal = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>';
+  const sc = $('shiftChip'); if (!sc) return;
+  sc.className = `ss-item ${s ? (s.isDay ? 'ss-day' : 'ss-night') : ''}`;
+  sc.innerHTML = s ? `<span class="ss-ic">${s.isDay ? sun : moon}</span><span class="ss-tx"><small>${s.isDay ? 'กะเช้า · 06:00–18:00' : 'กะดึก · 18:00–06:00'}</small><b>กะ ${s.crew} <em>วันที่ ${s.n}/4</em></b></span>` : `<span class="ss-ic">${sun}</span><span class="ss-tx"><small>กะ</small><b>-</b></span>`;
+  if ($('fyChip')) $('fyChip').innerHTML = `<span class="ss-ic">${cal}</span><span class="ss-tx"><small>Fiscal week</small><b>${w.fy} · ${w.ww}</b></span>`;
 }
 
 /* ===================== THEME ===================== */
@@ -1811,7 +2327,7 @@ function build3D(){
     return '#' + ca.map((v, j) => Math.round(v + (cb[j] - v) * f).toString(16).padStart(2, '0')).join('');
   };
   const xray = on => [upMat, beamMat, deckMat].forEach(m => { if (m.transparent === on) return; m.transparent = on; m.opacity = on ? 0.18 : 1; m.depthWrite = !on; m.needsUpdate = true; });
-  const TYPE_CAP = { IM:8, FOF:32, OTHER:8 };
+  const TYPE_CAP = { IM:8, FOF:36, OTHER:8 };
   const trayType = r => {
     const t = String(r.TRAY || '').toUpperCase(); if (t === 'IM' || t === 'FOF') return t;
     const s = `${r.TYPE} ${r.ITEM} ${r.PRODUCT}`.toUpperCase(); return /FOF/.test(s) ? 'FOF' : /\bIM\b|IM[_\s-]|^IM/.test(s) ? 'IM' : 'OTHER';
@@ -2230,7 +2746,7 @@ function build3D(){
       c.heat.visible = !!hc; c.heatOp = hop; c.heat.material.opacity = hop;
       if (hc) c.heat.material.color.set(lin(hc));
       if (pulse) pulsing.push(c);
-      /* split each row into trays: IM holds 8, FOF holds 32 */
+      /* split each row into trays: IM holds 8, FOF holds 36 */
       const list = [];
       pr.forEach(r => {
         const t = trayType(r), cap = TYPE_CAP[t];
@@ -2295,7 +2811,7 @@ function stop3D(){ three.running = false; }
 /* ===================== 3D: SEARCH & FLY · COLOUR MODES · LEGEND ===================== */
 const MODE_LEGEND = {
   normal: `<span><i style="background:var(--empty)"></i>Empty</span><span><i style="background:var(--brand)"></i>Normal</span><span><i style="background:var(--warn)"></i>Warning</span><span><i style="background:var(--danger)"></i>Over</span>
-    <span><i style="background:#2F6FD6"></i>ถาด IM (8 ชิ้น)</span><span><i style="background:#8B4FD0"></i>ถาด FOF (32 ชิ้น)</span><span><i style="background:#0B9E8A"></i>ไม่ระบุชนิดถาด</span>`,
+    <span><i style="background:#2F6FD6"></i>ถาด IM (8 ชิ้น)</span><span><i style="background:#8B4FD0"></i>ถาด FOF (36 ชิ้น)</span><span><i style="background:#0B9E8A"></i>ไม่ระบุชนิดถาด</span>`,
   fill: `<span class="ramp"><i></i></span><span>0%</span><span>75% (Warning)</span><span>100% (Over · กะพริบ)</span><span class="hint-small">โครงแร็กโปร่งใสเพื่อให้เห็นทะลุ</span>`,
   age: `<span><i style="background:#2FA84F"></i>&lt; 7 วัน</span><span><i style="background:#E3A008"></i>7–13 วัน</span><span><i style="background:#E5484D"></i>≥ 14 วัน (กะพริบ)</span><span><i style="background:#7A8794"></i>ไม่มี Received Date</span>`,
   search: `<span><i style="background:#FFD43B"></i>ตรงกับคำค้น</span><span><i style="background:#D3D9DE"></i>อื่นๆ (จางลง)</span>`,
@@ -2464,7 +2980,7 @@ const TESTER_COLORS = { T1:'#3B82C4', T2:'#6EBE49', T3:'#E3A008', '':'#9AA6B1' }
 const shiftStartOf = ms => { const d = new Date(ms), h = d.getHours(); const s = new Date(d); s.setMinutes(0, 0, 0); if (h >= 6 && h < 18) s.setHours(6); else if (h >= 18) s.setHours(18); else { s.setDate(s.getDate() - 1); s.setHours(18); } return s.getTime(); };
 const dayStartOf = ms => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
 let statBy = 'day';
-const trayCount = p => Math.ceil(p[4] / ({ IM:8, FOF:32 }[String(p[10] || p[5]).toUpperCase()] || 8));
+const trayCount = p => Math.ceil(p[4] / ({ IM:8, FOF:36 }[String(p[10] || p[5]).toUpperCase()] || 8));
 function renderStats(){
   const el = $('statBody');
   const adds = histLog.filter(e => e.a === 'add' && e.f && e.f[4] > 0 && e.src !== 'external');
@@ -2972,11 +3488,12 @@ function pickCheckout(){
   if (held.length){ holdBlock(held[0].JOB_NO, 'หยิบออก'); held.forEach(r => pick.done.delete(r._id)); renderPick(); return; }
   if (!confirm(`นำออกจาก Store ${rows.length} รายการ · ${fmt(sumQty(rows))} ชิ้น ?\n(บันทึกทันที · กด Undo ได้ถ้าผิด)`)) return;
   store = store.filter(r => !pick.done.has(r._id));
+  const snN = snOutRows(rows, 'Pick List');
   pick.done.clear();
   logCtx = { src:'pick' };
   saveAll(false);
   buildFilterBar(); buildJobFilterBar(); renderAll();
-  showToast('นำออกแล้ว', `${rows.length} รายการ · ${fmt(sumQty(rows))} ชิ้น · กด Undo ได้ถ้าผิด`);
+  showToast('นำออกแล้ว', `${rows.length} รายการ · ${fmt(sumQty(rows))} ชิ้น${snN ? ` · HSA SN ออก ${snN} ตัว` : ''} · กด Undo ได้ถ้าผิด`);
   renderPick();
 }
 
@@ -3007,11 +3524,14 @@ function cmdkCommands(){
     C('🔢', 'Cycle Count ประจำกะ', 'Insights', () => { setTab('insights'); setTimeout(() => $('ccBody').scrollIntoView({ behavior:'smooth', block:'center' }), 200); }, 'cycle count นับ'),
     C('⏲', 'จับเวลาแบบเดิม (Before)', 'Kaizen', () => { setTab('insights'); setTimeout(() => $('kaizenCard').scrollIntoView({ behavior:'smooth' }), 200); }, 'kaizen before จับเวลา'),
     C('💾', 'Export Store CSV', 'ไฟล์', exportStore, 'export csv'),
+    C('🔖', 'ยิง HSA Serial ออก', 'เครื่องมือ', openSnOut, 'sn serial hsa scan out ยิงออก นำออก'),
+    C('🧾', 'Export HSA Serial CSV', 'ไฟล์', exportSerials, 'sn serial hsa export csv'),
     C('📘', 'คู่มือการใช้งาน', 'ช่วยเหลือ', openGuide, 'guide คู่มือ help'),
     C('🧭', 'เริ่มทัวร์แนะนำ', 'ช่วยเหลือ', startTour, 'tour ทัวร์'),
     C('🌗', 'สลับโหมดสว่าง / มืด', 'ธีม', () => $('themeBtn').click(), 'theme dark light'),
   ];
   posKeys().forEach(k => { const [rk, sd, f, c] = k.split('|'); const q = sumQty(positionRows(store, rk, sd, f, c)); list.push(C('📍', keyTxt(k), `${q}/${LIMIT} ชิ้น`, () => { setTab('3d'); setTimeout(() => { if (three.ready){ clearFly(); three.flyTo(k); kzFindDone('palette'); } openPos(rk, sd, f, c); }, 250); }, `${rk}-${sd} ${rk}${sd} ${f} ${c} ช่อง ตำแหน่ง`)); });
+  Object.values(serials).filter(snInStore).forEach(s => list.push(C('🏷', s.sn, `${s.jobNo} · ${snLocTxt(s)}`, () => openSnJob(s.job, s.sn), `sn serial hsa ${s.jobNo}`)));
   storeJobs(store).forEach(j => list.push(C('🔎', j.jobNo, `${j.qty} ชิ้น · ${j.locations}`, () => { setTab('3d'); setTimeout(() => { $('flyBox').value = j.jobNo; flySearch(j.jobNo, 'palette'); }, 250); }, `${j.items} ${(j.detail && j.detail['Requester Name']) || ''}`)));
   return list;
 }
@@ -3025,7 +3545,7 @@ function openCmdk(){
 function renderCmdk(){
   const q = $('cmdkInput').value.toLowerCase().trim().replace(/\s+/g, ' ');
   const words = q.split(' ').filter(Boolean);
-  cmdk.items = (words.length ? cmdk.all.filter(c => { const hay = `${c.label} ${c.kw} ${c.hint}`.toLowerCase().replace(/[-·]/g, ' '); return words.every(w => hay.includes(w.replace(/-/g, ' ').trim()) || hay.replace(/\s/g, '').includes(w.replace(/[-\s]/g, ''))); }) : cmdk.all.filter(c => c.icon !== '📍' && c.icon !== '🔎')).slice(0, 40);
+  cmdk.items = (words.length ? cmdk.all.filter(c => { const hay = `${c.label} ${c.kw} ${c.hint}`.toLowerCase().replace(/[-·]/g, ' '); return words.every(w => hay.includes(w.replace(/-/g, ' ').trim()) || hay.replace(/\s/g, '').includes(w.replace(/[-\s]/g, ''))); }) : cmdk.all.filter(c => c.icon !== '📍' && c.icon !== '🔎' && c.icon !== '🏷')).slice(0, 40);
   cmdk.sel = Math.min(cmdk.sel, Math.max(0, cmdk.items.length - 1));
   $('cmdkList').innerHTML = cmdk.items.map((c, i) => `<button type="button" role="option" class="${i === cmdk.sel ? 'on' : ''}" data-ci="${i}"><span class="ci">${c.icon}</span><span class="cl">${esc(c.label)}</span><span class="ch">${esc(c.hint)}</span></button>`).join('') || '<div class="empty-ins" style="margin:8px">ไม่พบคำสั่งหรือข้อมูลที่ตรงกัน</div>';
   const on = $('cmdkList').querySelector('.on'); if (on) on.scrollIntoView({ block:'nearest' });
@@ -3681,6 +4201,7 @@ function renderDashboard(){
   const rows = filteredData();
   renderActiveFilterText();
   renderKPIs(rows);
+  renderOverviewCharts(rows);
   renderRackMap(rows);
   renderTopItems(rows);
   renderAlerts(rows);

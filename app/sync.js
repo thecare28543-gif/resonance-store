@@ -11,10 +11,10 @@
   'use strict';
   /* data that must be the same on every PC; everything else (theme, tab, editor name…) stays per PC */
   const SHARED = ['resStoreV7', 'jobDetailV7', 'disposeDataV7', 'lastUpdatedV7', 'resLogV1', 'resLogSnapV1', 'resLogStartV1',
-    'resHoldV1', 'resHoldLogV1', 'resHoldAuditV1', 'resKaizenV1', 'resCycleV1', 'resOwnerEmailV1', 'resZoneV1', 'resTrainV1'];
+    'resHoldV1', 'resHoldLogV1', 'resHoldAuditV1', 'resKaizenV1', 'resCycleV1', 'resOwnerEmailV1', 'resZoneV1', 'resTrainV1', 'resSerialV1'];
   const API = 'api/', POLL_MS = 5000, RETRY_MS = 15000, BOOT_TIMEOUT = 3000;
   /* app version: change it whenever app.js / sync.js change, so a PC on old files shows up */
-  const VER = '2026.11.13';
+  const VER = '2026.12.16.6';
   const ls = window.localStorage, rawSet = Storage.prototype.setItem, rawRemove = Storage.prototype.removeItem;
   const st = {
     mode: location.protocol === 'file:' ? 'local' : 'connecting',   /* local | connecting | online | saving | offline */
@@ -100,6 +100,9 @@
     chip.className = `sync-chip ${st.mode}`;
     chip.innerHTML = `<i></i><span>${txt}</span><small style="opacity:.6;margin-left:6px">v${VER}</small>`;
     chip.title = `สถานะการบันทึกข้อมูล · เวอร์ชัน ${VER} · คลิกเพื่อดู Backup`;
+    /* user 2026-12-16: no status chip in normal use; it comes back only when the server cannot be reached
+       (data waits on this PC). Backup stays in ⋯ เพิ่มเติม → Backup & กู้คืนข้อมูล. */
+    chip.hidden = st.mode !== 'offline';
   }
   /* another PC on the server runs other (older) files: say so every 30 min until it is updated */
   let appsWarnAt = 0;

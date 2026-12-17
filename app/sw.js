@@ -1,9 +1,9 @@
 /* RESONANCE STORE · offline copy of the app files.
    Server down: the page still opens from this cache and works on the PC's own data (sync.js queues the changes).
    Network first, so a new version on the server is picked up as soon as it is reachable. /api is never cached. */
-const CACHE = 'resonance-store-v5';
+const CACHE = 'resonance-store-v12';
 const FILES = ['./', 'RESONANCE_STORE.html', 'styles.css', 'sync.js', 'app.js',
-  'lib/xlsx.full.min.js', 'lib/three.min.js', 'lib/OrbitControls.js', 'lib/qrcode.js', 'lib/jsQR.js', 'training-manual.pdf',
+  'lib/xlsx.full.min.js', 'lib/three.min.js', 'lib/OrbitControls.js', 'lib/qrcode.js', 'lib/jsQR.js', 'lib/logo-anim.js', 'lib/i18n.js', 'lib/i18n-en.js', 'training-manual.pdf',
   'manual.html', 'manual/01-top.png', 'manual/02-add.png', 'manual/03-find.png', 'manual/04-pick.png', 'manual/05-hold.png',
   'manual/06-backup.png', 'manual/07-train-form.png', 'manual/08-quiz.png'];
 

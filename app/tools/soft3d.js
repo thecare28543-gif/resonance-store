@@ -72,7 +72,7 @@
     this.setSize = (w, h, st) => {
       cssW = w; cssH = h;
       const cw = Math.max(1, Math.floor(w * ratio)), ch = Math.max(1, Math.floor(h * ratio));
-      if (canvas.width !== cw || canvas.height !== ch){ canvas.width = cw; canvas.height = ch; lastSig = 0; }
+      if (canvas.width !== cw || canvas.height !== ch){ canvas.width = cw; canvas.height = ch; lastSig = 0; if (img) ctx.drawImage(buf, 0, 0, cw, ch); /* keep the old picture until the next one is ready */ }
       if (st !== false){ canvas.style.width = w + 'px'; canvas.style.height = h + 'px'; }
     };
     this.setClearColor = (c, a) => { clearC.set(c); if (a !== undefined) clearA = a; }; this.getClearColor = t => t.copy(clearC);

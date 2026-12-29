@@ -2,6 +2,12 @@
 
 Newest first. One line per release: date · who · what · why.
 
+## 2026-12-29 · Sirinya Mungjuntuek · 3D works in browsers that block WebGL (app.js / sync.js / server.js unchanged, VER stays 2026.12.16.6)
+- **Why:** the company Edge does not allow WebGL, so the 3D Store and the log-in scene could not be drawn.
+- **lib/three.min.js:** a CPU renderer is appended after the unchanged three.js r128. It takes over only when WebGL is missing; PCs with WebGL draw as before. Same scene and clicks, no cast shadows, fewer pictures per second. While someone types in a field it stops drawing for a moment so typing stays quick.
+- **Source:** `app/tools/soft3d.js`. After an edit run `python tools/add_soft3d.py lib/three.min.js` in `app/`. To try it on a PC that has WebGL: `localStorage.setItem('rsSoft3d','1')` and reload.
+- Tests with WebGL blocked (headless Edge, fictional data). Not yet checked on a company PC.
+
 ## 2026-12-17 · Sirinya Mungjuntuek · release 2026.12.16.6: HSA Serial scanning, real tray pictures, TH/EN switch, dashboard charts
 - **Dashboard (ภาพรวม):** chart panel under the KPIs (rack side vs 480 capacity, job age bins, 14-day trend, share by Product / Type, Top 10 oldest jobs), KPI sparklines and click-to-filter, hover card on rack positions and jobs, frozen first column in the Jobs / Data Entry tables, status strip (shift · fiscal week · last update), animated lab logo (`lib/logo-anim.js`). The sync chip now shows only when offline.
 - **HSA Serial** (shared key `resSerialV1`, synced like the other keys, no server change): scan SNs while receiving (optional; a warning when fewer than the quantity, more can be scanned later); Jobs → "SN x/y" window lists every SN with position · tray · pocket; "ยิง SN ออก" takes them out one by one (Scrap / back to owner / other lab), each SN takes 1 piece off its row, HOLD jobs are blocked; Pick List and zone moves carry the SNs; Ctrl+K finds an SN; Export HSA Serial CSV.
